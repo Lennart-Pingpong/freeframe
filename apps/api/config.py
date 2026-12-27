@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     oidc_button_label: str = ""
     oidc_button_icon_url: str = ""
+    # Members of this group at the provider get an account with their first
+    # sign-in, and nobody else signs in there. Empty = only connected accounts.
+    oidc_signup_group: str = ""
     # Live event streams (GET /events/{project_id}). Authorization is checked
     # again for as long as a stream stays open, not only when it connects, so a
     # subscriber who loses access (removed from the project, deactivated, token
@@ -192,7 +195,7 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_button_label", "oidc_button_icon_url")
+    @field_validator("oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_button_label", "oidc_button_icon_url", "oidc_signup_group")
     @classmethod
     def _strip_oidc(cls, value: str) -> str:
         return value.strip()

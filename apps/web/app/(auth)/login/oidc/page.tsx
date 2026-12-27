@@ -19,7 +19,7 @@ export default function OidcReturnPage() {
   const router = useRouter()
   const [error, setError] = useState('')
   const [connecting, setConnecting] = useState(false)
-  const [notConnected, setNotConnected] = useState(false)
+  const [errorCode, setErrorCode] = useState<string>()
   const started = useRef(false)
 
   useEffect(() => {
@@ -51,7 +51,7 @@ export default function OidcReturnPage() {
         await useAuthStore.getState().fetchUser()
         router.replace(safeInternalPath(pending.returnTo))
       } catch (err) {
-        setNotConnected(err instanceof ApiError && err.code === 'oidc_not_connected')
+        setErrorCode(err instanceof ApiError ? err.code : undefined)
         setError(err instanceof ApiError ? err.detail : 'Something went wrong. Please start again.')
       }
     }
@@ -59,7 +59,7 @@ export default function OidcReturnPage() {
   }, [router])
 
   // Everyone's first sign-in this way ends here, so it is a next step, not an error.
-  if (notConnected) {
+  if (errorCode === 'oidc_not_connected') {
     return (
       <div className="animate-slide-up">
         <div className="mb-8" role="status">
@@ -69,6 +69,27 @@ export default function OidcReturnPage() {
         <Button asChild size="lg" className="w-full">
           <Link href={SIGN_IN_TO_CONNECT_PATH}>Sign in to connect</Link>
         </Button>
+      </div>
+    )
+  }
+
+  const wayBack = (
+    <Button asChild variant="secondary" size="lg" className="w-full">
+      <Link href={connecting ? PROFILE_PATH : '/login'}>
+        {connecting ? 'Back to your profile' : 'Back to sign in'}
+      </Link>
+    </Button>
+  )
+
+  // Nothing went wrong either: an admin at the provider decides who is let in.
+  if (errorCode === 'oidc_group_required') {
+    return (
+      <div className="animate-slide-up">
+        <div className="mb-8" role="status">
+          <h1 className="text-xl font-semibold text-text-primary mb-1">You need to be let in first</h1>
+          <p className="text-sm text-text-secondary">{error}</p>
+        </div>
+        {wayBack}
       </div>
     )
   }
@@ -89,11 +110,7 @@ export default function OidcReturnPage() {
           >
             {error}
           </div>
-          <Button asChild variant="secondary" size="lg" className="w-full">
-            <Link href={connecting ? PROFILE_PATH : '/login'}>
-              {connecting ? 'Back to your profile' : 'Back to sign in'}
-            </Link>
-          </Button>
+          {wayBack}
         </div>
       )}
     </div>

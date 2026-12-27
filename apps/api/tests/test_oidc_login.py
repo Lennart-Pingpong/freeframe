@@ -9,7 +9,7 @@ import hashlib
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
@@ -17,17 +17,20 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from sqlalchemy import update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from apps.api.config import settings
+from apps.api.config import Settings, settings
 from apps.api.models.user import User, UserStatus
+from apps.api.routers import oidc as oidc_router
 from apps.api.services import oidc_service
 from apps.api.services.auth_service import create_access_token, create_refresh_token, decode_token
 
 ISSUER = "https://id.example.com/realm"
 CLIENT_ID = "freeframe"
 CODE = "one-time-code"
+ACCESS_TOKEN = "the-access-token"
+GROUP = "FreeFrame"
 
 
 def _rsa_key():
@@ -58,6 +61,7 @@ class Provider:
         self.nonce = None
         self.challenge = None
         self.token_answer = None
+        self.userinfo = {}
         self.down = None
         self.during_exchange = lambda: None
         self.requests = []
@@ -70,7 +74,7 @@ class Provider:
         }
         return jwt.encode({k: v for k, v in claims.items() if v is not None}, **self.signing)
 
-    def request(self, method, url, *, timeout, follow_redirects, data=None, auth=None):
+    def request(self, method, url, *, timeout, follow_redirects, data=None, auth=None, headers=None):
         self.requests.append((method, url, data, auth))
         assert timeout and not follow_redirects
         path = url.removeprefix(ISSUER)
@@ -82,6 +86,9 @@ class Provider:
             return httpx.Response(200, json=self.metadata)
         if path == "/jwks":
             return httpx.Response(200, json={"keys": self.keys})
+        if path == "/userinfo":
+            assert (method, headers) == ("GET", {"Authorization": f"Bearer {ACCESS_TOKEN}"})
+            return httpx.Response(200, json={k: v for k, v in self.userinfo.items() if v is not None})
         assert (method, path) == ("POST", "/token")
         self.during_exchange()
         if self.token_answer:
@@ -90,7 +97,7 @@ class Provider:
         assert base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == self.challenge
         assert data["grant_type"] == "authorization_code" and data["code"] == CODE
         assert data["redirect_uri"] == "http://localhost:3000/login/oidc"
-        return httpx.Response(200, json={"id_token": self.id_token(), "access_token": "unused"})
+        return httpx.Response(200, json={"id_token": self.id_token(), "access_token": ACCESS_TOKEN})
 
     def fetched(self, path):
         return sum(1 for _, url, _, _ in self.requests if url == ISSUER + path)
@@ -134,10 +141,10 @@ def api(db):
 @pytest.fixture
 def person(db):
     def make(subject=None, issuer=ISSUER, **fields):
-        user = User(
-            email=f"oidc-{uuid.uuid4()}@test.local", name="Person",
-            oidc_issuer=issuer if subject else None, oidc_subject=subject, **fields,
-        )
+        user = User(**{
+            "email": f"oidc-{uuid.uuid4()}@test.local", "name": "Person",
+            "oidc_issuer": issuer if subject else None, "oidc_subject": subject, **fields,
+        })
         db.add(user)
         db.commit()
         return user
@@ -253,6 +260,300 @@ def test_login_does_not_accept_an_open_invite(api, provider, person):
     user = person("alice", status=UserStatus.pending_invite)
     assert "pending invite" in sign_in(api, provider).json()["detail"]
     assert user.status == UserStatus.pending_invite and not user.email_verified
+
+
+# ── signing up, with OIDC_SIGNUP_GROUP ──────────────────────────────────────
+
+@pytest.fixture
+def members(provider, monkeypatch):
+    """The provider of an instance that takes in the members of GROUP."""
+    monkeypatch.setattr(settings, "oidc_signup_group", GROUP)
+    provider.metadata["userinfo_endpoint"] = f"{ISSUER}/userinfo"
+    provider.userinfo = {
+        "sub": "alice", "name": "Alice Example", "preferred_username": "alice",
+        "email": f"alice-{uuid.uuid4()}@example.com", "groups": ["staff", GROUP],
+    }
+    return provider
+
+
+def count(db, *conditions):
+    return db.scalar(select(func.count()).select_from(User).where(*conditions))
+
+
+def refused_as_not_connected(answer):
+    return (answer.status_code, answer.json().get("detail")) == (403, oidc_router.NOT_CONNECTED_DETAIL)
+
+
+def test_without_a_group_nothing_is_asked_about_the_person(api, provider, person, db):
+    provider.metadata["userinfo_endpoint"] = f"{ISSUER}/userinfo"
+    provider.userinfo = {"sub": "alice", "email": "new@example.com", "groups": ["", GROUP]}
+    before = count(db)
+    assert refused_as_not_connected(sign_in(api, provider))
+    person("alice")
+    assert sign_in(api, provider).status_code == 200
+    assert provider.fetched("/userinfo") == 0
+    assert count(db) == before + 1
+
+
+@pytest.mark.parametrize("supported, scope", [
+    (["openid", "groups"], "openid profile email groups"),
+    (["openid", "groups_v2"], "openid profile email"),
+    (None, "openid profile email"),
+    ("groups", "openid profile email"),
+    (7, "openid profile email"),
+], ids=str)
+def test_a_group_asks_for_the_scopes_the_provider_has(api, members, supported, scope):
+    members.metadata["scopes_supported"] = supported
+    answer = api.post("/auth/oidc/start", json={"purpose": "login"})
+    assert parse_qs(urlsplit(answer.json()["authorization_url"]).query)["scope"] == [scope]
+
+
+def test_a_member_nobody_knows_gets_an_ordinary_account(api, members, db):
+    address = members.userinfo["email"]
+    members.userinfo["email"] = address.replace("alice", "Alice")
+    answer = sign_in(api, members)
+    assert answer.status_code == 200, answer.text
+    user = db.scalars(select(User).where(User.oidc_subject == "alice")).one()
+    assert decode_token(answer.json()["access_token"])["sub"] == str(user.id)
+    assert (user.email, user.name, user.oidc_issuer) == (address, "Alice Example", ISSUER)
+    assert (user.status, user.email_verified) == (UserStatus.active, True)
+    assert (user.is_superadmin, user.password_hash, user.invite_token) == (False, None, None)
+
+    # From now on the login counts, not the address.
+    members.userinfo["email"] = "moved@example.com"
+    again = sign_in(api, members)
+    assert decode_token(again.json()["access_token"])["sub"] == str(user.id)
+    assert (count(db, User.email == "moved@example.com"), user.email) == (0, address)
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"invite_token_expires_at": datetime.now(timezone.utc) - timedelta(days=1)},
+], ids=["open", "expired"])
+def test_an_open_invite_is_accepted_by_its_address_in_any_case(api, members, person, fields):
+    user = person(
+        email=members.userinfo["email"].replace("alice", "ALICE"), name="As invited",
+        status=UserStatus.pending_invite,
+        **{"invite_token": "link", "invite_token_expires_at": datetime.now(timezone.utc) + timedelta(days=7), **fields},
+    )
+    user_id = user.id
+    answer = sign_in(api, members)
+    assert answer.status_code == 200, answer.text
+    assert decode_token(answer.json()["access_token"])["sub"] == str(user_id)
+    assert (user.oidc_issuer, user.oidc_subject) == (ISSUER, "alice")
+    assert (user.status, user.email_verified) == (UserStatus.active, True)
+    assert (user.invite_token, user.invite_token_expires_at) == (None, None)
+    assert (user.name, user.password_hash) == ("As invited", None)
+    assert api.get("/auth/invite/link").status_code == 404
+
+
+def _membership(db, user):
+    from apps.api.models.project import Project, ProjectMember, ProjectRole
+    owner = User(email=f"owner-{uuid.uuid4()}@example.com", name="Owner")
+    db.add(owner)
+    db.flush()
+    project = Project(name="Film", created_by=owner.id)
+    db.add(project)
+    db.flush()
+    member = ProjectMember(project_id=project.id, user_id=user.id, role=ProjectRole.editor)
+    db.add(member)
+    db.commit()
+    return member, ProjectRole.editor
+
+
+def test_an_accepted_invite_keeps_its_projects(api, members, person, db):
+    user = person(email=members.userinfo["email"], status=UserStatus.pending_invite)
+    member, role = _membership(db, user)
+    assert sign_in(api, members).status_code == 200
+    db.refresh(member)
+    assert (member.user_id, member.role, member.deleted_at) == (user.id, role, None)
+
+
+INVITED = {"status": UserStatus.pending_invite}
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"email_verified": True},
+    {"is_superadmin": True},
+    {"status": UserStatus.deactivated},
+    {"status": UserStatus.pending_verification},
+    {"deleted_at": datetime.now(timezone.utc)},
+    {**INVITED, "deleted_at": datetime.now(timezone.utc)},
+    {**INVITED, "email_verified": True},
+    {**INVITED, "is_superadmin": True},
+    {**INVITED, "subject": "bob"},
+    {**INVITED, "subject": "bob", "issuer": "https://old.example.com"},
+], ids=lambda fields: ",".join(f"{k}={getattr(v, 'value', v)}"[:35] for k, v in fields.items()) or "active")
+def test_an_address_never_opens_any_other_account(api, members, person, db, fields):
+    # Even though the provider vouches for the address.
+    members.userinfo["email_verified"] = True
+    user = person(email=members.userinfo["email"], invite_token="link", **fields)
+    columns = [c.key for c in User.__table__.columns]
+    before, people = {c: getattr(user, c) for c in columns}, count(db)
+    assert refused_as_not_connected(sign_in(api, members))
+    db.refresh(user)
+    assert {c: getattr(user, c) for c in columns} == before
+    assert count(db) == people
+
+
+@pytest.mark.parametrize("fields, status", [
+    ({}, 200), ({"status": UserStatus.deactivated}, 403), (INVITED, 403),
+])
+def test_a_connected_member_is_treated_as_before(api, members, person, db, fields, status):
+    person("alice", **fields)
+    members.userinfo.pop("email")
+    people = count(db)
+    assert sign_in(api, members).status_code == status
+    assert count(db) == people
+
+
+def test_a_deleted_account_is_not_opened_or_replaced(api, members, person, db):
+    person("alice", email=members.userinfo["email"], deleted_at=datetime.now(timezone.utc))
+    assert refused_as_not_connected(sign_in(api, members))
+    # Its login is still taken, too.
+    members.userinfo["email"] = "another@example.com"
+    assert refused_as_not_connected(sign_in(api, members))
+
+
+@pytest.mark.parametrize("groups", [
+    None, [], ["staff"], ["freeframe"], [f" {GROUP}", f"{GROUP} "], [f"x{GROUP}y"], f"x{GROUP}y", GROUP, {GROUP: True}, [[GROUP]], 7,
+], ids=str)
+def test_only_members_of_the_group_sign_in_or_connect(api, members, person, db, groups):
+    members.userinfo["groups"] = groups
+    people = count(db)
+
+    def refused(answer):
+        return (answer.status_code, answer.json()["detail"]) == (403, oidc_service.GROUP_REQUIRED_DETAIL)
+
+    assert refused(sign_in(api, members))
+    assert count(db) == people
+    other = person()
+    body = begin(api, members, "connect", bearer(other))
+    assert refused(api.post("/auth/oidc/connect", json=body, headers=bearer(other)))
+    assert other.oidc_subject is None
+    person("alice")
+    assert refused(sign_in(api, members))
+
+
+def test_the_group_is_read_without_the_spaces_around_it():
+    assert Settings(_env_file=None, oidc_signup_group=f" {GROUP}\t").oidc_signup_group == GROUP
+
+
+@pytest.mark.parametrize("groups, told", [(None, True), (GROUP, True), (["staff"], False), ([GROUP], False)], ids=str)
+def test_the_log_names_a_missing_list_of_groups_and_nothing_about_the_person(api, members, caplog, groups, told):
+    caplog.set_level(logging.DEBUG)
+    members.userinfo.update(groups=groups, phone_number="+49 555 0100")
+    sign_in(api, members)
+    assert ("no list of groups" in caplog.text) is told
+    for private in (members.userinfo["email"], "Alice Example", "+49 555 0100", ACCESS_TOKEN):
+        assert private not in caplog.text
+
+
+def test_a_member_connects_an_account_whatever_its_address(api, members, person):
+    user = person()
+    body = begin(api, members, "connect", bearer(user))
+    assert api.post("/auth/oidc/connect", json=body, headers=bearer(user)).status_code == 204
+    assert user.oidc_subject == "alice"
+
+
+@pytest.mark.parametrize("subject", ["bob", "", None])
+def test_userinfo_has_to_be_about_the_person_who_signed_in(api, members, person, subject):
+    person("alice")
+    person("bob")
+    members.userinfo["sub"] = subject
+    answer = sign_in(api, members)
+    assert (answer.status_code, answer.json()) == (400, {"detail": oidc_service.REFUSED_DETAIL})
+
+
+@pytest.mark.parametrize("answer, status", [
+    (httpx.ReadTimeout("slow"), 503), (httpx.Response(500, json={}), 503),
+    (httpx.Response(200, text="a.signed.jwt"), 503),
+    (httpx.Response(302, headers={"location": "http://169.254.169.254/"}), 503),
+    (httpx.Response(401, json={"sub": "alice", "groups": [GROUP]}), 400),
+], ids=repr)
+def test_without_userinfo_nobody_signs_in(api, members, person, caplog, answer, status):
+    caplog.set_level(logging.DEBUG)
+    person("alice")
+    members.down = ("/userinfo", answer)
+    refused = sign_in(api, members)
+    assert refused.status_code == status
+    assert ACCESS_TOKEN not in caplog.text + refused.text
+
+
+def test_a_group_needs_a_provider_with_userinfo(api, members, caplog):
+    del members.metadata["userinfo_endpoint"]
+    assert api.post("/auth/oidc/start", json={"purpose": "login"}).status_code == 503
+    assert "userinfo_endpoint" in caplog.text
+
+
+@pytest.mark.parametrize("address", [None, "", "alice", "a@b@example.com", 7, ["a@example.com"], "a\x00@example.com", "a" * 250 + "@example.com"], ids=lambda a: str(a)[:20])
+def test_an_account_needs_a_usable_address(api, members, db, address):
+    members.userinfo["email"] = address
+    people = count(db)
+    answer = sign_in(api, members)
+    assert (answer.status_code, answer.json()) == (403, {"detail": oidc_router.NO_EMAIL_DETAIL})
+    assert count(db) == people
+
+
+@pytest.mark.parametrize("name, username, shown", [
+    ("  Alice  ", "alice", "Alice"),
+    (None, "alice", "alice"),
+    ("   ", "alice", "alice"),
+    ("a" * 256, "alice", "alice"),
+    ("Al\x00ice", "alice", "alice"),
+    (["Alice"], None, None),
+    (None, None, None),
+], ids=lambda v: str(v)[:12])
+def test_an_account_always_gets_a_name(api, members, db, name, username, shown):
+    members.userinfo.update(name=name, preferred_username=username)
+    assert sign_in(api, members).status_code == 200
+    user = db.scalars(select(User).where(User.oidc_subject == "alice")).one()
+    assert user.name == (shown or members.userinfo["email"].split("@")[0])
+
+
+@pytest.mark.parametrize("invited", [False, True], ids=["new", "invited"])
+@pytest.mark.parametrize("first", ["race-a", "race-b"], ids=["the same login", "another login"])
+def test_two_first_sign_ins_at_once_end_in_one_account(members, monkeypatch, invited, first):
+    """The first one runs in full while the second has just looked the address up."""
+    from fastapi.testclient import TestClient
+    from apps.api.database import SessionLocal
+    from apps.api.main import app
+
+    address, owner_of, answers = members.userinfo["email"], oidc_router.get_email_owner, {}
+    # The browser's code says whose login it is.
+    monkeypatch.setattr(oidc_service, "redeem", lambda ticket, state, code, purpose: (
+        (ISSUER, code), {**members.userinfo, "sub": code},
+    ))
+
+    def post(subject):
+        client = TestClient(app, raise_server_exceptions=False)
+        return client.post("/auth/oidc/login", json={"code": subject, "state": "s", "ticket": "t"})
+
+    def look_then_be_overtaken(db, email):
+        owner = owner_of(db, email)
+        monkeypatch.setattr(oidc_router, "get_email_owner", owner_of)
+        answers["first"] = post(first)
+        return owner
+
+    monkeypatch.setattr(oidc_router, "get_email_owner", look_then_be_overtaken)
+    try:
+        with SessionLocal() as db:
+            if invited:
+                db.add(User(email=address, name="Invited", **INVITED))
+                db.commit()
+            second = post("race-a")
+            user = db.scalars(select(User).where(User.email == address)).one()
+        # With two people behind one unconfirmed address, never both in one account.
+        assert user.oidc_subject == first
+        assert decode_token(answers["first"].json()["access_token"])["sub"] == str(user.id)
+        if first == "race-a":
+            assert decode_token(second.json()["access_token"])["sub"] == str(user.id)
+        else:
+            assert refused_as_not_connected(second)
+    finally:
+        with SessionLocal() as db:
+            db.execute(delete(User).where(User.email == address))
+            db.commit()
 
 
 # ── the id_token ─────────────────────────────────────────────────────────────

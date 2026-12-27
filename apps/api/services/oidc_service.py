@@ -3,8 +3,12 @@ provider in the environment.
 
 What belongs to one attempt (state, nonce, PKCE verifier) travels in a signed
 ticket the browser holds until the provider sends it back, so nothing is stored
-here. Nobody is matched by email address: `redeem` returns issuer and subject,
-and only an account connected to exactly that pair is signed in.
+here. `redeem` returns issuer and subject, and an account belongs to a login only
+once it is connected to exactly that pair.
+
+With OIDC_SIGNUP_GROUP, `redeem` also lets only members of that group through and
+returns what the provider says about them. The email address in there is a claim,
+not a proof: at many providers people type it in themselves.
 """
 import base64
 import hashlib
@@ -46,6 +50,14 @@ REFUSED_DETAIL = (
     "The sign-in provider's answer could not be accepted. Please start again, "
     "and tell an admin if it keeps happening."
 )
+# Coded, because the web app shows it as a state of things, not as an error.
+GROUP_REQUIRED_DETAIL = {
+    "code": "oidc_group_required",
+    "message": (
+        "Your login is not in the group that may use this server. "
+        "Ask an admin to add you to it at the sign-in provider, then try again."
+    ),
+}
 
 # RFC 6749 section 5.2. Only these are logged: the rest of an error answer is
 # free text that can repeat the code.
@@ -88,10 +100,10 @@ def _document(url: str, *, fresh: bool = False) -> dict:
 def _provider() -> dict:
     url = settings.oidc_issuer.rstrip("/") + "/.well-known/openid-configuration"
     document = _document(url)
-    missing = [
-        key for key in ("authorization_endpoint", "token_endpoint", "jwks_uri")
-        if not isinstance(document.get(key), str)
-    ]
+    needed = ["authorization_endpoint", "token_endpoint", "jwks_uri"]
+    if settings.oidc_signup_group:
+        needed.append("userinfo_endpoint")
+    missing = [key for key in needed if not isinstance(document.get(key), str)]
     if document.get("issuer") != settings.oidc_issuer or missing:
         logger.error(
             "OIDC: %s names the issuer %r and OIDC_ISSUER is %r (they must be identical, "
@@ -107,16 +119,26 @@ def _redirect_uri() -> str:
     return settings.frontend_url.strip().rstrip("/") + "/login/oidc"
 
 
+def _scope(provider: dict) -> str:
+    if not settings.oidc_signup_group:
+        return "openid"
+    supported = provider.get("scopes_supported")
+    # Not a standard scope, and a provider may refuse one it does not know.
+    groups = isinstance(supported, list) and "groups" in supported
+    return "openid profile email" + (" groups" if groups else "")
+
+
 def start(purpose: Purpose, user_id: uuid.UUID | None = None) -> tuple[str, str]:
     """The provider's sign-in URL and the ticket that `redeem` wants back."""
-    endpoint = _provider()["authorization_endpoint"]
+    provider = _provider()
+    endpoint = provider["authorization_endpoint"]
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
     query = urlencode({
         "response_type": "code",
         "client_id": settings.oidc_client_id,
         "redirect_uri": _redirect_uri(),
-        "scope": "openid",
+        "scope": _scope(provider),
         "state": state,
         "nonce": nonce,
         "code_challenge": challenge.rstrip(b"=").decode(),
@@ -142,8 +164,9 @@ def start(purpose: Purpose, user_id: uuid.UUID | None = None) -> tuple[str, str]
 
 def redeem(
     ticket: str, state: str, code: str, purpose: Purpose, user_id: uuid.UUID | None = None
-) -> tuple[str, str]:
-    """Trade the provider's code for the verified (issuer, subject) behind it."""
+) -> tuple[tuple[str, str], dict]:
+    """Trade the provider's code for the verified (issuer, subject) behind it, and
+    the person's userinfo, which is empty without OIDC_SIGNUP_GROUP."""
     attempt = decode_token(ticket)
     if (
         not attempt
@@ -154,16 +177,41 @@ def redeem(
     ):
         raise HTTPException(status_code=400, detail=EXPIRED_DETAIL)
     provider = _provider()
-    id_token = _exchange_code(provider, code, attempt["verifier"])
+    tokens = _exchange_code(provider, code, attempt["verifier"])
     try:
-        claims = _verified_claims(provider, id_token, attempt["nonce"])
+        claims = _verified_claims(provider, tokens["id_token"], attempt["nonce"])
     except (jwt.PyJWTError, ValueError, TypeError, AttributeError) as exc:
         logger.warning("OIDC: refused an id_token (%s)", type(exc).__name__)
         raise HTTPException(status_code=400, detail=REFUSED_DETAIL) from None
-    return claims["iss"], claims["sub"]
+    profile = {}
+    if settings.oidc_signup_group:
+        profile = _userinfo(provider, tokens.get("access_token"), claims["sub"])
+        _require_group(profile)
+    return (claims["iss"], claims["sub"]), profile
 
 
-def _exchange_code(provider: dict, code: str, verifier: str) -> str:
+def _userinfo(provider: dict, access_token: object, subject: str) -> dict:
+    status, body = _request(
+        "GET", provider["userinfo_endpoint"], headers={"Authorization": f"Bearer {access_token}"}
+    )
+    # OpenID Connect Core section 5.3.2: an answer about anyone else must not be used.
+    if status != 200 or body.get("sub") != subject:
+        logger.warning("OIDC: userinfo answered HTTP %s, or for another subject", status)
+        raise HTTPException(status_code=400, detail=REFUSED_DETAIL)
+    return body
+
+
+def _require_group(profile: dict) -> None:
+    groups = profile.get("groups")
+    # In a string, `in` would also find the group inside another one's name.
+    if not isinstance(groups, list):
+        logger.warning("OIDC: userinfo has no list of groups, so nobody can be in OIDC_SIGNUP_GROUP")
+    elif settings.oidc_signup_group in groups:
+        return
+    raise HTTPException(status_code=403, detail=GROUP_REQUIRED_DETAIL)
+
+
+def _exchange_code(provider: dict, code: str, verifier: str) -> dict:
     form = {
         "grant_type": "authorization_code",
         "code": code,
@@ -181,7 +229,7 @@ def _exchange_code(provider: dict, code: str, verifier: str) -> str:
             form["client_secret"] = settings.oidc_client_secret
     status, body = _request("POST", provider["token_endpoint"], data=form, auth=auth)
     if status == 200 and isinstance(body.get("id_token"), str):
-        return body["id_token"]
+        return body
     error = body.get("error")
     known = isinstance(error, str) and error in _TOKEN_ERRORS
     logger.warning(

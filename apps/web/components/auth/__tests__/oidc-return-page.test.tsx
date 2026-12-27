@@ -110,6 +110,24 @@ it('leads a login that is not connected yet to the profile, by way of signing in
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
+it.each([
+  ['login', 'Back to sign in', '/login'],
+  ['connect', 'Back to your profile', '/settings/profile'],
+])('says calmly that the group is missing, without offering to connect (%s)', async (purpose, link, href) => {
+  answers[`/auth/oidc/${purpose}`] = {
+    status: 403,
+    body: { detail: { code: 'oidc_group_required', message: 'Ask an admin to add you.' } },
+  }
+  comeBack('?code=c1&state=s1', { purpose, ticket: 't1', returnTo: null })
+  await renderPage()
+  expect(await screen.findByRole('heading', { name: 'You need to be let in first' })).toBeInTheDocument()
+  expect(screen.getByRole('status')).toHaveTextContent('Ask an admin to add you.')
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(screen.getAllByRole('link')).toHaveLength(1)
+  expect(screen.getByRole('link', { name: link })).toHaveAttribute('href', href)
+  expect(router.replace).not.toHaveBeenCalled()
+})
+
 it('leads back to the profile when connecting failed', async () => {
   answers['/auth/oidc/connect'] = { status: 409, body: { detail: 'Already taken.' } }
   comeBack('?code=c1&state=s1', { purpose: 'connect', ticket: 't1', returnTo: null })
