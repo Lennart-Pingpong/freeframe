@@ -1,4 +1,7 @@
 """Sign-in through the instance's OpenID Connect provider (off unless configured)."""
+import logging
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -11,10 +14,14 @@ from ..middleware.rate_limit import rate_limit
 from ..models.user import User, UserStatus
 from ..schemas.auth import DisplayName, NewUserEmail, TokenResponse
 from ..schemas.oidc import OidcCallback, OidcStartRequest, OidcStartResponse
-from ..services import oidc_service
+from ..services import oidc_service, s3_service
 from ..services.auth_service import get_email_owner, get_user_by_id
+from ..services.avatar_keys import avatar_prefix, delete_own_avatar
 from ..services.session_cookies import require_same_origin_for_web
 from .auth import INVITE_NOT_ACCEPTED_DETAIL, _issue_tokens
+from .users import AVATAR_CONTENT_TYPES, AVATAR_MAX_BYTES
+
+logger = logging.getLogger(__name__)
 
 # Coded, because the web app answers it with the way to connect, not as an error.
 NOT_CONNECTED_DETAIL = {
@@ -63,6 +70,8 @@ def login(body: OidcCallback, request: Request, response: Response, db: Session 
     user = _connected_user(db, identity)
     if not user and settings.oidc_signup_group:
         user = _sign_up(db, identity, profile)
+        if user:
+            _adopt_picture(db, user, profile)
     if not user:
         raise HTTPException(status_code=403, detail=NOT_CONNECTED_DETAIL)
     if user.status == UserStatus.deactivated:
@@ -134,13 +143,41 @@ def _display_name(profile: dict, email: str) -> str:
     return email.partition("@")[0]
 
 
+def _adopt_picture(db: Session, user: User, profile: dict) -> None:
+    """Give an account without a picture the one from the provider. Only when it
+    gets connected, or whoever removes theirs would find it back the next time.
+    Nothing that goes wrong here stops the sign-in."""
+    if user.avatar_url:
+        return
+    user_id = user.id
+    # Hands the connection back to the pool while the picture travels.
+    db.rollback()
+    try:
+        found = oidc_service.picture(profile, AVATAR_MAX_BYTES)
+        if not found:
+            return
+        content, content_type = found
+        key = f"{avatar_prefix(user_id)}{uuid.uuid4()}.{AVATAR_CONTENT_TYPES[content_type]}"
+        s3_service.put_object(key, content, content_type=content_type, quick=True)
+        adopted = db.query(User).filter(
+            User.id == user_id, User.avatar_url.is_(None), User.deleted_at.is_(None),
+        ).update({"avatar_url": key})
+        db.commit()
+    except Exception as exc:
+        logger.warning("OIDC: could not take over a profile picture (%s)", type(exc).__name__)
+        db.rollback()
+        return
+    if not adopted:
+        delete_own_avatar(user_id, key)
+
+
 @router.post("/connect", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(rate_limit("oidc_connect", 30, 60))])
 def connect(body: OidcCallback, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Connect the signed-in account to this login."""
     user_id = current_user.id
     # Hands the connection back to the pool while the provider takes its time.
     db.rollback()
-    identity, _ = oidc_service.redeem(body.ticket, body.state, body.code, "connect", user_id)
+    identity, profile = oidc_service.redeem(body.ticket, body.state, body.code, "connect", user_id)
     # Read again: the account may have been deleted or deactivated meanwhile.
     user = get_user_by_id(db, user_id)
     if not user or user.status == UserStatus.deactivated:
@@ -153,6 +190,7 @@ def connect(body: OidcCallback, db: Session = Depends(get_db), current_user: Use
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="This login is already connected to another account.") from None
+    _adopt_picture(db, user, profile)
 
 
 @router.post("/disconnect", status_code=status.HTTP_204_NO_CONTENT)

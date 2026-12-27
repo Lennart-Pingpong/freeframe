@@ -128,7 +128,8 @@ def get_s3_client():
 
 @lru_cache(maxsize=1)
 def _get_probe_client():
-    """Client for bounded, advisory lookups on the request path (see _PROBE_S3_CONFIG).
+    """Client for bounded, advisory lookups on the request path (see _PROBE_S3_CONFIG),
+    and for the small write a request can do without (`put_object(quick=True)`).
 
     Kept separate from `get_s3_client` because its timeouts would be wrong for the
     calls that legitimately take a long time: CompleteMultipartUpload on a large
@@ -748,14 +749,15 @@ def generate_internal_presigned_get_url(s3_key: str, expires_in: int = 3600) -> 
 
 def put_object(
     s3_key: str, body: bytes, content_type: str | None = None, cache_control: str | None = None,
-    media: bool = False,
+    media: bool = False, quick: bool = False,
 ) -> None:
     """Upload a small object directly (for processed files like thumbnails).
 
     `media=True` writes it in S3_STORAGE_CLASS; anything else (a project
-    poster) stays on the bucket default.
+    poster) stays on the bucket default. `quick=True` gives up within seconds
+    where storage hangs, for a request that can do without the object.
     """
-    s3 = get_s3_client()
+    s3 = _get_probe_client() if quick else get_s3_client()
     kwargs = {"Bucket": settings.s3_bucket, "Key": s3_key, "Body": body}
     if content_type:
         kwargs["ContentType"] = content_type

@@ -5,12 +5,15 @@ checks run for real. The accounts live in the real Postgres: the unique
 constraint is what keeps one login from opening two accounts.
 """
 import base64
+import gzip
 import hashlib
 import logging
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
@@ -24,7 +27,8 @@ from sqlalchemy.orm import Session
 from apps.api.config import Settings, settings
 from apps.api.models.user import User, UserStatus
 from apps.api.routers import auth as auth_router, oidc as oidc_router
-from apps.api.services import oidc_service
+from apps.api.services import oidc_service, s3_service
+from apps.api.routers.users import AVATAR_MAX_BYTES
 from apps.api.services.auth_service import create_access_token, create_refresh_token, decode_token, verify_password
 
 ISSUER = "https://id.example.com/realm"
@@ -606,6 +610,185 @@ def test_an_invite_accepted_by_its_link_is_not_shared_with_a_member(members, mon
         with SessionLocal() as db:
             db.execute(delete(User).where(User.email == address))
             db.commit()
+
+
+# ── the profile picture ──────────────────────────────────────────────────────
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+JPEG = b"\xff\xd8\xff" + b"pixels"
+WEBP = b"RIFF\x10\x00\x00\x00WEBPpixels"
+
+
+@pytest.fixture
+def pictures(members, monkeypatch):
+    """The provider also serves a picture; `stored` is what reached the bucket."""
+    members.userinfo["picture"] = f"{ISSUER}/avatar/alice"
+    members.picture = lambda: httpx.Response(200, content=iter([PNG[:5], PNG[5:]]), headers={"content-type": "text/html"})
+    members.asked, members.stored = [], []
+
+    @contextmanager
+    def stream(method, url, *, timeout, follow_redirects, headers):
+        assert timeout and not follow_redirects
+        assert headers == {"Accept-Encoding": "identity"}  # and no access token
+        members.asked.append((method, str(url)))
+        yield members.picture()
+
+    monkeypatch.setattr(oidc_service.httpx, "stream", stream)
+    monkeypatch.setattr(s3_service, "put_object", lambda *args, **kwargs: members.stored.append((args, kwargs)))
+    return members
+
+
+def _alice(db):
+    return db.scalars(select(User).where(User.oidc_subject == "alice")).one()
+
+
+@pytest.mark.parametrize("content, extension, content_type", [
+    (PNG, "png", "image/png"), (JPEG, "jpg", "image/jpeg"), (WEBP, "webp", "image/webp"),
+])
+def test_a_new_account_starts_with_its_picture(api, pictures, db, content, extension, content_type):
+    pictures.picture = lambda: httpx.Response(200, content=iter([content]), headers={"content-type": "text/html"})
+    assert sign_in(api, pictures).status_code == 200
+    user = _alice(db)
+    assert user.avatar_url.startswith(f"avatars/{user.id}/") and user.avatar_url.endswith(f".{extension}")
+    assert pictures.asked == [("GET", f"{ISSUER}/avatar/alice")]
+    assert pictures.stored == [((user.avatar_url, content), {"content_type": content_type, "quick": True})]
+
+
+@pytest.mark.parametrize("own", [None, "avatars/mine.png"])
+def test_an_invite_and_a_connected_account_get_it_unless_they_have_one(api, pictures, person, db, own):
+    invited = person(email=pictures.userinfo["email"], avatar_url=own, **INVITED)
+    assert sign_in(api, pictures).status_code == 200
+    pictures.userinfo["sub"], pictures.claims = "bob", {"sub": "bob"}
+    member = person(avatar_url=own)
+    body = begin(api, pictures, "connect", bearer(member))
+    assert api.post("/auth/oidc/connect", json=body, headers=bearer(member)).status_code == 204
+    assert len(pictures.asked) == len(pictures.stored) == (0 if own else 2)
+    for user in (invited, member):
+        db.refresh(user)
+        assert user.avatar_url == own if own else user.avatar_url.startswith(f"avatars/{user.id}/")
+
+
+def test_a_removed_picture_does_not_come_back_with_the_next_sign_in(api, pictures, db):
+    headers = {"Authorization": f"Bearer {sign_in(api, pictures).json()['access_token']}"}
+    assert api.delete(f"/users/{_alice(db).id}/avatar", headers=headers).status_code == 200
+    assert sign_in(api, pictures).status_code == 200
+    assert (_alice(db).avatar_url, len(pictures.asked)) == (None, 1)
+
+
+def test_nobody_who_is_refused_makes_the_server_fetch_a_picture(api, pictures, person):
+    person(email=pictures.userinfo["email"])
+    assert refused_as_not_connected(sign_in(api, pictures))
+    pictures.userinfo["groups"] = []
+    assert sign_in(api, pictures).status_code == 403
+    assert pictures.asked == []
+
+
+@pytest.mark.parametrize("address", [
+    "https://evil.example.com/a.png", "http://id.example.com/a.png", "https://id.example.com:8443/a.png",
+    "https://id.example.com@evil.example.com/a.png", "https://id.example.com.evil.example.com/a.png",
+    "http://169.254.169.254/latest", "//evil.example.com/a.png", "/avatar/alice", "file:///etc/passwd",
+    "data:image/png;base64,AAAA", "https://[", "", None, 7, [f"{ISSUER}/avatar/alice"],
+], ids=str)
+def test_only_the_providers_own_address_is_asked_for_a_picture(api, pictures, db, address):
+    pictures.userinfo["picture"] = address
+    assert sign_in(api, pictures).status_code == 200
+    assert (pictures.asked, pictures.stored, _alice(db).avatar_url) == ([], [], None)
+
+
+def test_the_providers_address_may_name_its_default_port(api, pictures, db):
+    pictures.userinfo["picture"] = "https://ID.example.com:443/avatar/alice"
+    assert sign_in(api, pictures).status_code == 200
+    assert _alice(db).avatar_url
+
+
+def _raise(error):
+    raise error
+
+
+@pytest.mark.parametrize("answer", [
+    lambda: _raise(httpx.ConnectError("down")), lambda: _raise(RuntimeError("anything")),
+    lambda: httpx.Response(404, content=iter([PNG])),
+    lambda: httpx.Response(302, content=iter([PNG]), headers={"location": "http://169.254.169.254/"}),
+    lambda: httpx.Response(200, content=iter([b"<svg/>"]), headers={"content-type": "image/png"}),
+    lambda: httpx.Response(200, content=iter([b"RIFF\x10\x00\x00\x00WAVE"]), headers={"content-type": "image/webp"}),
+    lambda: httpx.Response(200, content=iter([b"GIF89a"])), lambda: httpx.Response(200, content=iter([])),
+    lambda: httpx.Response(200, content=iter([PNG, b"x" * AVATAR_MAX_BYTES])),
+], ids=["down", "crash", "404", "302", "svg", "wav", "gif", "empty", "too large"])
+def test_a_picture_that_does_not_work_out_does_not_stop_the_sign_in(api, pictures, db, answer):
+    pictures.picture = answer
+    assert sign_in(api, pictures).status_code == 200
+    assert (len(pictures.asked), pictures.stored, _alice(db).avatar_url) == (1, [], None)
+
+
+def test_storage_that_is_down_does_not_stop_the_sign_in(api, pictures, db, monkeypatch):
+    monkeypatch.setattr(s3_service, "put_object", lambda *a, **k: _raise(RuntimeError("storage")))
+    assert sign_in(api, pictures).status_code == 200
+    assert _alice(db).avatar_url is None
+
+
+def test_a_picture_holds_no_connection_and_gives_way_to_an_uploaded_one(api, pictures, db, monkeypatch):
+    held, deleted = [], []
+    served = pictures.picture
+
+    def meanwhile():
+        held.append(db.in_transaction())
+        db.get_bind().execute(update(User).where(User.oidc_subject == "alice").values(avatar_url="uploaded"))
+        return served()
+
+    pictures.picture = meanwhile
+    monkeypatch.setattr(s3_service, "delete_object", deleted.append)
+    assert sign_in(api, pictures).status_code == 200
+    assert held == [False]
+    assert _alice(db).avatar_url == "uploaded"
+    assert deleted == [pictures.stored[0][0][0]]
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """A real provider on this machine, for what the HTTP client itself does."""
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(302 if self.path == "/moved" else 200)
+            if self.path == "/moved":
+                self.send_header("Location", "/ok")
+            if self.path == "/packed":
+                self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            if self.path == "/slow":
+                try:
+                    for byte in PNG * 100:
+                        self.wfile.write(bytes([byte]))
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+            else:
+                self.wfile.write(gzip.compress(PNG) if self.path == "/packed" else PNG)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        origin = f"http://127.0.0.1:{httpd.server_port}"
+        monkeypatch.setattr(settings, "oidc_issuer", origin + "/realm")
+        yield lambda path: oidc_service.picture({"picture": origin + path}, 1000), paths
+        httpd.shutdown()
+
+
+def test_a_picture_is_read_as_sent_without_redirects_and_in_bounded_time(server, monkeypatch):
+    fetch, paths = server
+    assert fetch("/ok") == (PNG, "image/png")
+    assert fetch("/moved") is None
+    assert fetch("/packed") is None
+    assert paths == ["/ok", "/moved", "/packed"]
+    # Every byte arrives in time, the picture as a whole does not.
+    monkeypatch.setattr(oidc_service, "REQUEST_TIMEOUT_SECONDS", 0.5)
+    started = time.monotonic()
+    assert fetch("/slow") is None
+    assert 0.4 < time.monotonic() - started < 3
 
 
 # ── the id_token ─────────────────────────────────────────────────────────────

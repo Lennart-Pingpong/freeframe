@@ -211,6 +211,41 @@ def _require_group(profile: dict) -> None:
     raise HTTPException(status_code=403, detail=GROUP_REQUIRED_DETAIL)
 
 
+def picture(profile: dict, max_bytes: int) -> tuple[bytes, str] | None:
+    """The person's profile picture and its MIME type. May raise httpx errors.
+
+    People may be able to set this address themselves, so this server only follows
+    it to the provider's own origin, and nowhere from there."""
+    address = profile.get("picture")
+    if not isinstance(address, str):
+        return None
+    url, issuer = httpx.URL(address), httpx.URL(settings.oidc_issuer)
+    if (url.scheme, url.host, url.port) != (issuer.scheme, issuer.host, issuer.port):
+        logger.warning("OIDC: left out a profile picture that is not on the provider's own address")
+        return None
+    content = b""
+    deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+    with httpx.stream(
+        "GET", url, timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False,
+        headers={"Accept-Encoding": "identity"},
+    ) as response:
+        if response.status_code != 200:
+            return None
+        # Raw, because a compressed answer could unpack to any size.
+        for chunk in response.iter_raw():
+            content += chunk
+            if len(content) > max_bytes or time.monotonic() > deadline:
+                return None
+    # The header is whatever the uploader made the provider say.
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return content, "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return content, "image/jpeg"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return content, "image/webp"
+    return None
+
+
 def _exchange_code(provider: dict, code: str, verifier: str) -> dict:
     form = {
         "grant_type": "authorization_code",

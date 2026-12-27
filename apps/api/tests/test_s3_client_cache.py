@@ -118,3 +118,13 @@ def test_internal_presigned_get_url_uses_probe_client(monkeypatch):
         "params": {"Bucket": "test-bucket", "Key": "raw/video.mov"},
         "expires_in": 300,
     }
+
+
+def test_put_object_gives_up_quickly_only_when_asked(monkeypatch):
+    patient, bounded = MagicMock(), MagicMock()
+    monkeypatch.setattr(s3_service, "get_s3_client", lambda: patient)
+    monkeypatch.setattr(s3_service, "_get_probe_client", lambda: bounded)
+    s3_service.put_object("posters/a.png", b"x")
+    assert (patient.put_object.call_count, bounded.put_object.call_count) == (1, 0)
+    s3_service.put_object("avatars/a.png", b"x", quick=True)
+    assert (patient.put_object.call_count, bounded.put_object.call_count) == (1, 1)
