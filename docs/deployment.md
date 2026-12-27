@@ -717,7 +717,7 @@ AWS_MAIL_REGION=us-east-1
 
 Optional. People can sign in with a login they already have at an OpenID Connect provider your organization runs, such as Nextcloud, Keycloak or Authentik. Magic codes and passwords keep working next to it.
 
-1. At the provider, register a client for the authorization code flow with the redirect URI `https://your-domain.com/login/oidc` (your `FRONTEND_URL` plus `/login/oidc`). FreeFrame always uses PKCE, so a public client without a secret works too. It asks for the `openid` scope only.
+1. At the provider, register a client for the authorization code flow with the redirect URI `https://your-domain.com/login/oidc` (your `FRONTEND_URL` plus `/login/oidc`). FreeFrame always uses PKCE, so a public client without a secret works too. It asks for the `openid` scope only, unless you set a [sign-up group](#let-a-group-sign-up-by-itself).
 2. Configure it in `.env.prod`, then recreate the API with `docker compose --env-file .env.prod -f docker-compose.prod.yml up -d api` (with the same `-f` files you start FreeFrame with):
 
    ```
@@ -735,12 +735,43 @@ Optional. People can sign in with a login they already have at an OpenID Connect
 
 What it does and does not do:
 
-- **Accounts are never created or matched by email address.** Only a login that its owner connected opens an account, and each login opens one account at most. Invites are still accepted on the invite screen.
+- **Accounts are never created or matched by email address,** unless you set a [sign-up group](#let-a-group-sign-up-by-itself). Only a login that its owner connected opens an account, and each login opens one account at most. Invites are still accepted on the invite screen.
 - **Log out ends the FreeFrame session only.** The provider keeps its own, so on a shared computer sign out there too. **Connect** asks the provider for a fresh sign-in (`prompt=login`), so that it does not pick up whoever is still signed in there; a provider that ignores this connects that person's login.
 - **A connection outlives a password change.** If someone else may have had access to an account, also check **Single sign-on** in its profile, and disconnect a login that is not yours.
 - **It is not offboarding.** Removing someone at the provider does not end their FreeFrame session or stop a magic code or password. Deactivate the account in FreeFrame.
 - **The button can come first.** Under **Settings → Instance → Instance settings**, *Default sign-in method* gains *Single sign-on*. The sign-in page then opens on the button, and never leaves for the provider by itself. Without the configuration it falls back to magic code.
 - **Changing `OIDC_ISSUER` means connecting again,** because a login counts only at the provider it was connected at.
+
+### Let a group sign up by itself
+
+Optional. Name a group at the provider, and its members need neither an invite nor the step with **Connect**: their first sign-in is also the sign-up.
+
+1. At the provider, create the group, add the people, and let the client have the `profile` and `email` scopes and a `groups` claim in the userinfo answer. FreeFrame asks for `openid profile email`, and for `groups` as well if the provider lists it under `scopes_supported` in its `/.well-known/openid-configuration`.
+2. Set `OIDC_SIGNUP_GROUP` to the group and recreate the API as above:
+
+   ```
+   OIDC_SIGNUP_GROUP=freeframe
+   ```
+
+   It is compared with the values in the `groups` claim, letter for letter, upper and lower case included. Depending on the provider that is the group's ID, its display name or a path such as `/freeframe`.
+
+What happens at a member's first sign-in depends on the email address the provider gives:
+
+| The address | Result |
+|---|---|
+| belongs to nobody here | A new account, without admin rights and without a password |
+| has an open invite | The invite is accepted, with the projects it was given. Its link stops working |
+| belongs to an existing account | Nothing changes. They sign in once the way they did before and click **Connect** |
+| has an open invite with admin rights | Nothing changes. They accept it with the link from the email |
+
+- **Everyone who uses the button has to be in the group,** also people who connected their account before you set it. Magic codes and passwords work without the group.
+- **An address never opens an account that is in use,** because not every provider confirms addresses. It can claim an open invite, though: if people can change their address at the provider, a member who enters an invited address gets that invite. In the same way a member can take an address nobody has here yet, and its real owner can then no longer be invited and lands in the member's account with a magic code. Where people can change their address freely at the provider, only put people into the group whom you trust with that.
+- **Taking someone out of the group is not offboarding.** They can no longer use the button, but a running session, a magic code and a password keep working. Deactivate the account in FreeFrame.
+- **Deleting an account does not keep a member out for good.** Their address stays blocked here, but with another address at the provider they could sign up again. Take them out of the group too, or deactivate the account instead of deleting it.
+
+If everybody is told that they are not in the group, look for a line starting with `OIDC:` in the API log: it says when the provider sends no list of groups at all.
+
+### When it does not work
 
 If the button reports that the provider is not answering, the API log names the reason (`docker compose logs api`, lines starting with `OIDC:`).
 
@@ -765,6 +796,7 @@ All environment variables are documented in [`.env.example`](../.env.example). K
 | `OIDC_CLIENT_SECRET` | Secret of the client at that provider. Empty for a public client | *(empty)* |
 | `OIDC_BUTTON_LABEL` | Text of the button on the sign-in page. Keep it short, it stays on one line | `Sign in with single sign-on` |
 | `OIDC_BUTTON_ICON_URL` | Address of a small square picture shown in that button, loaded by the visitor's browser. For Nextcloud, `/core/img/favicon.svg` on its domain | *(empty)* |
+| `OIDC_SIGNUP_GROUP` | Group at that provider whose members [sign up by signing in](#let-a-group-sign-up-by-itself), as spelled in the `groups` claim. Once set, only its members can use single sign-on | *(empty)* |
 | `FRONTEND_URL` | Your FreeFrame URL (with https://) | (required) |
 | `DOMAIN` | Your domain; required with `docker-compose.https.yml`, which requests the certificate | (optional) |
 | `ACME_EMAIL` | Email for Let's Encrypt notifications; required with `docker-compose.https.yml` | (optional) |
