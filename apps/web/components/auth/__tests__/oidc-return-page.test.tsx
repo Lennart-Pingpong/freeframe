@@ -120,7 +120,7 @@ it.each([
   }
   comeBack('?code=c1&state=s1', { purpose, ticket: 't1', returnTo: null })
   await renderPage()
-  expect(await screen.findByRole('heading', { name: 'You need to be let in first' })).toBeInTheDocument()
+  expect(await screen.findByRole('heading', { name: 'Ask an admin for access' })).toBeInTheDocument()
   expect(screen.getByRole('status')).toHaveTextContent('Ask an admin to add you.')
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   expect(screen.getAllByRole('link')).toHaveLength(1)

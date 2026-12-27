@@ -86,7 +86,7 @@ export default function OidcReturnPage() {
     return (
       <div className="animate-slide-up">
         <div className="mb-8" role="status">
-          <h1 className="text-xl font-semibold text-text-primary mb-1">You need to be let in first</h1>
+          <h1 className="text-xl font-semibold text-text-primary mb-1">Ask an admin for access</h1>
           <p className="text-sm text-text-secondary">{error}</p>
         </div>
         {wayBack}
