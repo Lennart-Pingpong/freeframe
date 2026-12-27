@@ -7,6 +7,7 @@ constraint is what keeps one login from opening two accounts.
 import base64
 import hashlib
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -17,14 +18,14 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from apps.api.config import Settings, settings
 from apps.api.models.user import User, UserStatus
-from apps.api.routers import oidc as oidc_router
+from apps.api.routers import auth as auth_router, oidc as oidc_router
 from apps.api.services import oidc_service
-from apps.api.services.auth_service import create_access_token, create_refresh_token, decode_token
+from apps.api.services.auth_service import create_access_token, create_refresh_token, decode_token, verify_password
 
 ISSUER = "https://id.example.com/realm"
 CLIENT_ID = "freeframe"
@@ -550,6 +551,57 @@ def test_two_first_sign_ins_at_once_end_in_one_account(members, monkeypatch, inv
             assert decode_token(second.json()["access_token"])["sub"] == str(user.id)
         else:
             assert refused_as_not_connected(second)
+    finally:
+        with SessionLocal() as db:
+            db.execute(delete(User).where(User.email == address))
+            db.commit()
+
+
+@pytest.mark.parametrize("meanwhile", [True, False], ids=["while the password is hashed", "afterwards"])
+def test_an_invite_accepted_by_its_link_is_not_shared_with_a_member(members, monkeypatch, meanwhile):
+    """Two people, one address: the invitee uses the link, a member signs in."""
+    from fastapi.testclient import TestClient
+    from apps.api.database import SessionLocal, engine
+    from apps.api.main import app
+
+    address, token, answers = members.userinfo["email"], uuid.uuid4().hex, []
+    member = threading.Thread(target=lambda: answers.append(
+        sign_in(TestClient(app, raise_server_exceptions=False), members)))
+
+    def member_waits():
+        with engine.connect() as conn:
+            return conn.scalar(text(
+                "SELECT count(*) FROM pg_stat_activity"
+                " WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0"))
+
+    hash_password = auth_router.hash_password
+
+    def hash_while_the_member_signs_in(password):
+        member.start()
+        deadline = time.monotonic() + 10
+        # Until the member is through, or cannot get any further before this is.
+        while member.is_alive() and not member_waits():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return hash_password(password)
+
+    if meanwhile:
+        monkeypatch.setattr(auth_router, "hash_password", hash_while_the_member_signs_in)
+    try:
+        with SessionLocal() as db:
+            db.add(User(email=address, name="Invited", invite_token=token, **INVITED))
+            db.commit()
+        accepted = TestClient(app, raise_server_exceptions=False).post(
+            "/auth/accept-invite", json={"token": token, "password": "invitees-password", "name": "Invitee"})
+        if not meanwhile:
+            member.start()
+        member.join(10)
+        assert accepted.status_code == 200, accepted.text
+        assert refused_as_not_connected(answers[0])
+        with SessionLocal() as db:
+            user = db.scalars(select(User).where(User.email == address)).one()
+        assert (user.oidc_issuer, user.oidc_subject, user.status) == (None, None, UserStatus.active)
+        assert verify_password("invitees-password", user.password_hash)
     finally:
         with SessionLocal() as db:
             db.execute(delete(User).where(User.email == address))

@@ -188,10 +188,13 @@ def get_invite_info(token: str, db: Session = Depends(get_db)):
 @router.post("/accept-invite", response_model=TokenResponse, response_model_exclude_none=True, dependencies=[Depends(require_same_origin_for_web)])
 def accept_invite(body: AcceptInviteRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     """Accept invite and set password. Email is already verified via invite."""
+    # Locked, because hashing the password below takes a moment. A group member's
+    # first single sign-on with the same address (routers/oidc.py) could take the
+    # invite over meanwhile, and both people would end up in one account.
     user = db.query(User).filter(
         User.invite_token == body.token,
         User.deleted_at.is_(None),
-    ).first()
+    ).with_for_update().first()
     
     # Without the status check a deactivated invitee walked past the
     # deactivation: everything below sets status=active and hands out tokens.

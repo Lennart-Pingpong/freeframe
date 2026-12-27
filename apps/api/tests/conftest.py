@@ -66,6 +66,7 @@ def _make_mock_db() -> MagicMock:
     db = MagicMock()
     db.query.return_value = db
     db.filter.return_value = db
+    db.with_for_update.return_value = db
     db.first.return_value = None
     db.all.return_value = []
     db.add.return_value = None
